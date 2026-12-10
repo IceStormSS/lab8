@@ -1,0 +1,20 @@
+.venv/
+.DS_Store
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+.pytest_cache/
+.coverage
+htmlcov/
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# Docker / локальні дані (Лабораторна робота №8)
+.env
+.env.*
+!.env.example
+backups/
+docker-compose.override.yml

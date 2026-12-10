@@ -1,0 +1,27 @@
+# =============================================================================
+# Production-налаштування (накладається поверх compose.yaml).
+#
+#   docker compose -f compose.yaml -f compose.prod.yaml up -d --build
+#   docker compose -f compose.yaml -f compose.prod.yaml logs -f
+#
+# Частина 2 (Матвій) додає сюди сервіс Nginx як reverse proxy та сервіс
+# резервного копіювання — див. lab-reports/TODO_LAB08_FOR_TEAMMATE.md.
+# =============================================================================
+services:
+  app:
+    restart: always
+    environment:
+      FLASK_ENV: production
+      # Після додавання Nginx встановіть TRUST_PROXY=1
+      TRUST_PROXY: ${TRUST_PROXY:-0}
+      WEB_CONCURRENCY: ${WEB_CONCURRENCY:-4}
+      GUNICORN_THREADS: ${GUNICORN_THREADS:-4}
+    # Коренева ФС лише для читання; запис — тільки в /app/data та /tmp
+    read_only: true
+    tmpfs:
+      - /tmp
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
