@@ -1,11 +1,8 @@
 # 🐳 Outerwear Shop у Docker (Лабораторна робота №8)
 
 Контейнеризація Flask-застосунку «Теплий Сезон»: багатоетапна збірка, SQLite у
-volume, health check, окремі development/production конфігурації та ротація логів.
-
-> **Статус:** Частина 1 (50 %) — контейнеризація застосунку.
-> Nginx reverse proxy та автоматичний backup входять у Частину 2
-> (див. [`lab-reports/TODO_LAB08_FOR_TEAMMATE.md`](lab-reports/TODO_LAB08_FOR_TEAMMATE.md)).
+volume, health check, окремі development/production конфігурації, Nginx reverse
+proxy, автоматичний backup/restore та ротація логів.
 
 ---
 
@@ -13,18 +10,21 @@ volume, health check, окремі development/production конфігураці
 
 ```mermaid
 flowchart LR
-    U[Браузер / Postman] -->|http://localhost:5000| A
+    U[Браузер / Postman] -->|"dev :5000"| A
+    U -->|"prod :8080"| N
 
     subgraph Docker Host
         subgraph Compose["Docker Compose"]
-            A["app<br/>python:3.12-slim<br/>Gunicorn + Flask<br/>uid 1001"]
+            N["nginx<br/>nginx:1.27-alpine<br/>reverse proxy"] -->|":80 → app:5000"| A["app<br/>python:3.12-slim<br/>Gunicorn + Flask<br/>uid 1001"]
             V[("volume shop-data<br/>/app/data/db.sqlite")]
+            B["backup<br/>scripts/backup.py<br/>gzip + retention 14"]
         end
         A --- V
+        B --- V
+        B --> F[("./backups<br/>db-*.sqlite.gz")]
     end
 
     A -.->|"GET /health"| H[HEALTHCHECK<br/>кожні 30 с]
-    N["Nginx reverse proxy<br/>(Частина 2)"] -.->|":80 → app:5000"| A
 ```
 
 **Ключові рішення:**
@@ -50,7 +50,10 @@ flowchart LR
 | `.dockerignore` | виключає з build context тести, `.venv`, БД, секрети, звіти |
 | `compose.yaml` | базовий сервіс `app`, volume, healthcheck, ліміти логів |
 | `compose.override.yaml` | **development**: Flask dev-сервер, bind mount коду, debug |
-| `compose.prod.yaml` | **production**: Gunicorn, `restart: always`, read-only ФС, логи 20 МБ × 5 |
+| `compose.prod.yaml` | **production**: Gunicorn, Nginx, backup, `restart: always`, read-only ФС, логи 20 МБ × 5 |
+| `nginx/default.conf` | конфігурація Nginx reverse proxy, gzip та security headers |
+| `scripts/backup.py` | online-резервне копіювання SQLite (`sqlite3.backup()` + gzip + retention) |
+| `scripts/restore.py` | відновлення SQLite з `.sqlite.gz` із перевіркою `PRAGMA integrity_check` |
 | `.env.example` | шаблон змінних середовища (копіюється у `.env`) |
 | `requirements.txt` | продакшн-залежності (Flask, Flasgger, Gunicorn) |
 | `requirements-dev.txt` | продакшн-залежності + pytest/coverage |
@@ -111,7 +114,29 @@ docker compose -f compose.yaml -f compose.prod.yaml logs -f app
 | Перезапуск | `unless-stopped` | `always` |
 | Файлова система | read-write | `read_only` + tmpfs `/tmp` |
 | Логи | 10 МБ × 3 | 20 МБ × 5 |
-| Порт | `${APP_PORT}:5000` | `${APP_PORT}:5000` (Nginx додається у Частині 2) |
+| Порт | `${APP_PORT}:5000` | Nginx на `${NGINX_PORT:-8080}:80`, `app` лише на `127.0.0.1:${APP_PORT:-5000}` |
+
+---
+
+## 4.1. Nginx reverse proxy (production)
+
+У production-стеку (`compose.prod.yaml`) трафік проходить за схемою:
+
+```text
+Client  →  Nginx (:8080 → :80)  →  Gunicorn app (:5000)
+```
+
+- **Єдина точка входу:** клієнти звертаються на `http://localhost:8080/`, а прямий порт `app` (`5000`) обмежений локальним інтерфейсом `127.0.0.1`.
+- **`TRUST_PROXY=1`:** у `compose.prod.yaml` увімкнено `ProxyFix` у Flask, щоб застосунок отримував реальний IP клієнта та протокол із заголовків `X-Real-IP`, `X-Forwarded-For`, `X-Forwarded-Proto`.
+- **Оптимізація та безпека (`nginx/default.conf`):** увімкнено `gzip`-стиснення, `server_tokens off`, обмеження тіла запиту `client_max_body_size 8m`, таймаути проксі та заголовки `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`.
+
+Перевірка через Nginx:
+
+```powershell
+curl.exe -I http://localhost:8080/
+curl.exe http://localhost:8080/health
+curl.exe http://localhost:8080/api/v1/products | Select-Object -First 1
+```
 
 ---
 
@@ -170,8 +195,28 @@ docker compose exec -T app python -c "import sqlite3; s=sqlite3.connect('/app/da
 docker compose cp app:/tmp/backup.sqlite ".\backups\db-$(Get-Date -Format yyyyMMdd-HHmmss).sqlite"
 ```
 
-Автоматичний backup за розкладом і скрипт відновлення — **Частина 2**
-(`scripts/backup.py`, сервіс `backup` у `compose.prod.yaml`).
+### Автоматичне резервне копіювання та відновлення
+
+У `compose.prod.yaml` працює окремий сервіс `backup` (`scripts/backup.py`), який:
+- створює першу копію одразу після старту, а далі — раз на добу (`--loop 86400`);
+- використовує `sqlite3.Connection.backup()` + `PRAGMA integrity_check` та стискає результат у `./backups/db-YYYYmmdd-HHMMSS.sqlite.gz`;
+- зберігає останні **14 копій** (`--keep 14`), автоматично видаляючи старіші.
+
+```powershell
+# Позаплановий backup (одноразово)
+docker compose -f compose.yaml -f compose.prod.yaml run --rm backup python /app/scripts/backup.py --source /data/db.sqlite --dest /backups --keep 14
+
+# Переглянути копії
+Get-ChildItem backups | Sort-Object LastWriteTime -Descending | Select-Object -First 5
+```
+
+> **УВАГА перед restore:** спочатку зупиніть `app`, щоб уникнути конфлікту запису у SQLite під час заміни файлу.
+
+```powershell
+docker compose -f compose.yaml -f compose.prod.yaml stop app
+docker compose -f compose.yaml -f compose.prod.yaml run --rm backup python /app/scripts/restore.py --backup /backups/db-YYYYmmdd-HHMMSS.sqlite.gz --target /data/db.sqlite
+docker compose -f compose.yaml -f compose.prod.yaml start app
+```
 
 ---
 
@@ -223,6 +268,16 @@ logging:
 
 Тобто максимум ~30 МБ логів на контейнер (у production — 100 МБ).
 
+### Логи Nginx та перевірка ротації
+
+```powershell
+# Логи доступу та помилок Nginx (production)
+docker compose -f compose.yaml -f compose.prod.yaml logs -f nginx
+
+# Перевірити конфігурацію ротації логів контейнера app
+docker inspect outerwear-shop-app --format "{{json .HostConfig.LogConfig}}"
+```
+
 ---
 
 ## 9. Корисні команди
@@ -250,9 +305,12 @@ docker compose config                   # перевірити merge конфі�
 | `database is locked` | забагато Gunicorn-воркерів; зменшіть `WEB_CONCURRENCY` до 2 |
 | Зміни в коді не видно (dev) | переконайтеся, що запущено без `-f compose.prod.yaml`; перезапустіть `docker compose restart app` |
 | `Permission denied` для `/app/data` (Linux) | `docker compose run --rm --user root app chown -R app:app /app/data` |
-| Порожня сторінка / 502 (після Частини 2) | Nginx не бачить `app`: перевірте `docker compose ps` і `depends_on` |
-
-Повний troubleshooting (Nginx, backup, restore) доповнюється у Частині 2.
+| `502 Bad Gateway` | `app` не `healthy`: перевірте `docker compose ps` та `docker compose logs app` |
+| `413 Request Entity Too Large` | збільште `client_max_body_size` у `nginx/default.conf` |
+| Nginx не стартує | `docker compose -f compose.yaml -f compose.prod.yaml logs nginx` (синтаксис конфігу) |
+| Backup падає з `Permission denied` | перевірте `user: "0:0"` у сервісі `backup` та права на `./backups` |
+| Restore не бачить БД / конфлікт | спочатку `stop app`, потім `restore.py`, потім `start app` |
+| `!override` не працює | оновіть Docker Compose до 2.24.4+ або приберіть блок `ports: !override` |
 
 ---
 
@@ -264,7 +322,8 @@ docker compose config                   # перевірити merge конфі�
 - [x] `/health` повертає `200` і `{"status":"ok"}`
 - [x] `docker compose ps` показує `healthy`
 - [x] Після `docker compose restart` дані в БД збережені
-- [x] `compose.prod.yaml` запускає Gunicorn, а не Flask dev-сервер
+- [x] `compose.prod.yaml` запускає Gunicorn, Nginx та сервіс `backup`
 - [x] Логи мають обмеження розміру
-
-Частина 2 додатково перевіряє Nginx (порт 8080), автоматичний backup і restore.
+- [ ] Сайт і Swagger UI відкриваються через Nginx на `http://localhost:8080/`
+- [ ] `curl -I http://localhost:8080/` містить заголовки безпеки (`X-Frame-Options`, `X-Content-Type-Options`)
+- [ ] `./backups` наповнюється `db-*.sqlite.gz` і restore перевірено на реальних даних
